@@ -1,5 +1,5 @@
 (asdf:defsystem "daphne"
-  :description "Bounded Debug Adapter Protocol sessions"
+  :description "A library implementing the Debug Adapter Protocol"
   :author      "Lambda Symbolics"
   :license     "ISC"
   :version     "0.1.0"
