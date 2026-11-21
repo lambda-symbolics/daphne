@@ -190,20 +190,21 @@ Adapter termination events set :TERMINATED but permit disconnect/cleanup."
 (defun session-events-page (session count &key accept)
   "Select up to COUNT events and return them and the remaining snapshot count.
 ACCEPT, when supplied, receives the selected list and remaining count before
-consumption. A nonlocal exit leaves the queue unchanged. New arrivals stay
-queued and count toward the bound. ACCEPT must not consume events recursively."
+consumption. Treat its event list and payloads as read-only. A nonlocal exit
+leaves the queue unchanged. New arrivals stay queued and count toward the bound.
+ACCEPT must not consume events recursively."
   (unless (typep count '(integer 1))
     (error 'dap-limit-error :message "Event page size must be positive."))
   (bt:with-lock-held ((session-event-consumer-lock session))
-    (multiple-value-bind (events remaining)
+    (multiple-value-bind (events remaining selected-count)
         (bt:with-lock-held ((session-lock session))
           (let* ((queue  (session-event-queue session))
                  (length (min count (session-event-count session))))
-            (values (subseq queue 0 length) (- (session-event-count session) length))))
+            (values (subseq queue 0 length) (- (session-event-count session) length) length)))
       (when accept (funcall accept events remaining))
       (bt:with-lock-held ((session-lock session))
-        (setf (session-event-queue session) (nthcdr (length events) (session-event-queue session)))
-        (decf (session-event-count session) (length events)))
+        (setf (session-event-queue session) (nthcdr selected-count (session-event-queue session)))
+        (decf (session-event-count session) selected-count))
       (values events remaining))))
 
 (defun deadline (timeout)
@@ -276,18 +277,21 @@ immutable after submission."
 
 (defun session-wait-event (session name &key (timeout 10) cancel-p accept)
   "Remove and return the first event named NAME; preserve other queued events.
-ACCEPT, when supplied, receives the event before consumption. A nonlocal exit
-leaves it queued. ACCEPT must not consume events recursively."
+ACCEPT, when supplied, receives the read-only event before consumption. A
+nonlocal exit leaves it queued. ACCEPT and CANCEL-P must not consume events
+recursively. Cancellation and timeout are checked again after acceptance."
   (let ((end (deadline timeout)))
     (loop
       (session--check session end cancel-p)
       (let ((event
               (bt:with-lock-held ((session-event-consumer-lock session))
+                (session--check session end cancel-p)
                 (let ((event (bt:with-lock-held ((session-lock session))
                                (find name (session-event-queue session)
                                      :key (lambda (value) (json-get value "event")) :test #'equal))))
                   (when event
                     (when accept (funcall accept event))
+                    (session--check session end cancel-p)
                     (bt:with-lock-held ((session-lock session))
                       (setf (session-event-queue session)
                             (delete event (session-event-queue session) :count 1))

@@ -1,4 +1,5 @@
 (defpackage #:daphne/test-support
+  (:documentation "Test support for Daphne adapter fixtures.")
   (:use #:cl)
   (:export #:fixture-command))
 

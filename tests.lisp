@@ -265,9 +265,48 @@
                                  (session-events session)))))
       (session-close session))))
 
+(defun test-event-acceptance ()
+  "Verify selection accounting and cancellation or timeout during acceptance."
+  (multiple-value-bind (session transport) (fixture-session)
+    (declare (ignore transport))
+    (unwind-protect
+         (progn
+           (session-initialize session)
+           (session-request session "events" (json-object))
+           (session-events-page session 2
+                                :accept (lambda (events remaining)
+                                          (declare (ignore remaining))
+                                          (setf (rest events) nil)))
+           (check (= 1 (length (session-events session)))))
+      (session-close session)))
+  (dolist (case '(:cancel :timeout))
+    (multiple-value-bind (session transport) (fixture-session)
+      (declare (ignore transport))
+      (unwind-protect
+           (progn
+             (session-initialize session)
+             (session-request session "events" (json-object))
+             (let ((cancelled nil))
+               (check-error (if (eq case :cancel) 'dap-cancelled 'dap-timeout)
+                            (lambda ()
+                              (session-wait-event
+                               session "custom"
+                               :timeout  0.05
+                               :cancel-p (lambda () cancelled)
+                               :accept   (lambda (event)
+                                           (declare (ignore event))
+                                           (if (eq case :cancel)
+                                               (setf cancelled t)
+                                               (sleep 0.1)))))))
+             (check (equal '(1 2 3)
+                           (mapcar (lambda (event) (json-get (json-get event "body") "ordinal"))
+                                   (session-events session)))))
+        (session-close session)))))
+
 (defun run-tests ()
   "Run framing and actual adapter-process tests; return assertion count."
   (let ((*test-checks* 0))
     (test-framing) (test-lifecycle) (test-correlation) (test-failures) (test-adversarial) (test-event-pages)
+    (test-event-acceptance)
     (format t "~&Daphne: ~D assertions passed.~%" *test-checks*)
     *test-checks*))
