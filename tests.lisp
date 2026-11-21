@@ -58,10 +58,8 @@
   (let* ((root  (asdf:system-source-directory "daphne"))
          (setup (or (uiop:getenv "DAPHNE_TEST_SETUP")
                     (namestring (merge-pathnames "../../.qlot/setup.lisp" root)))))
-    (apply #'start-adapter (namestring sb-ext:*runtime-pathname*)
-           (list "--noinform" "--script" (namestring (merge-pathnames "fixture.lisp" root))
-                 setup (namestring (merge-pathnames "daphne.asd" root)))
-           options)))
+    (multiple-value-bind (program arguments) (daphne/test-support:fixture-command setup)
+      (apply #'start-adapter program arguments options))))
 
 (defun test-lifecycle ()
   "Exercise launch and attach, configuration ordering and every semantic operation."
@@ -236,9 +234,40 @@
         (session-close session)
         (when (and thread (bt:thread-alive-p thread)) (bt:join-thread thread))))))
 
+(defun test-event-pages ()
+  "Exercise retryable selections, concurrent arrival and selective consumption."
+  (multiple-value-bind (session transport) (fixture-session :max-events 6)
+    (declare (ignore transport))
+    (unwind-protect
+         (progn
+           (session-initialize session)
+           (session-request session "events" (json-object))
+           (check-error 'dap-limit-error
+                        (lambda ()
+                          (session-events-page session 1
+                           :accept (lambda (events remaining)
+                                     (check (= 1 (length events)))
+                                     (check (= 2 remaining))
+                                     (session-request session "events" (json-object))
+                                     (error 'dap-limit-error :message "rejected")))))
+           (multiple-value-bind (events remaining) (session-events-page session 1)
+             (check (= 1 (json-get (json-get (first events) "body") "ordinal")))
+             (check (= 5 remaining)))
+           (check-error 'dap-limit-error
+                        (lambda ()
+                          (session-wait-event session "custom"
+                           :accept (lambda (event)
+                                     (declare (ignore event))
+                                     (error 'dap-limit-error :message "rejected")))))
+           (check (= 2 (json-get (json-get (session-wait-event session "custom") "body") "ordinal")))
+           (check (equal '(3 1 2 3)
+                         (mapcar (lambda (event) (json-get (json-get event "body") "ordinal"))
+                                 (session-events session)))))
+      (session-close session))))
+
 (defun run-tests ()
   "Run framing and actual adapter-process tests; return assertion count."
   (let ((*test-checks* 0))
-    (test-framing) (test-lifecycle) (test-correlation) (test-failures) (test-adversarial)
+    (test-framing) (test-lifecycle) (test-correlation) (test-failures) (test-adversarial) (test-event-pages)
     (format t "~&Daphne: ~D assertions passed.~%" *test-checks*)
     *test-checks*))

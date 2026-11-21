@@ -9,8 +9,12 @@
                 (:file "session") (:file "process"))
   :in-order-to ((asdf:test-op (asdf:test-op "daphne/tests"))))
 
-(asdf:defsystem "daphne/tests"
+(asdf:defsystem "daphne/test-support"
   :depends-on ("daphne")
+  :components ((:file "test-support")))
+
+(asdf:defsystem "daphne/tests"
+  :depends-on ("daphne" "daphne/test-support")
   :components ((:file "tests"))
   :perform    (asdf:test-op (operation system)
                 (declare (ignore operation system))

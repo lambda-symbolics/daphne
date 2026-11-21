@@ -109,8 +109,14 @@ bounded. Transport cleanup must also be bounded and interrupt blocked I/O.
   requests; `event-name` limits consumption to one event kind. Use this boundary
   for adapter extensions or finer per-thread lifecycle logic.
 - `(session-events session &key name)` drains events in arrival order, optionally
-  only the named kind. `(session-wait-event session name &key timeout cancel-p)`
-  removes the first matching event and preserves unrelated events.
+  only the named kind. `(session-events-page session count &key accept)` selects
+  a bounded page and returns the events and remaining snapshot count.
+  `(session-wait-event session name &key timeout cancel-p accept)` selects the
+  first matching event and preserves unrelated events. An `accept` callback
+  runs before consumption, outside the reader lock; a nonlocal exit retains the
+  selection. It must be bounded and must not recursively consume events from
+  the same session. Arrivals during acceptance remain queued and count toward
+  the event limit.
 - `(session-close session &optional failure)` closes and cleans up.
   `session-failure` returns the first connection failure.
 
