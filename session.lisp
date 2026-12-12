@@ -278,7 +278,9 @@ immutable after submission."
   (handler-case
       (let ((capabilities (session-request session "initialize" arguments :timeout timeout :cancel-p cancel-p)))
         (bt:with-lock-held ((session-lock session))
-          (setf (session-capabilities session) capabilities (session-state session) :initialized))
+          (setf (session-capabilities session) capabilities)
+          (when (eq (session-state session) :initializing)
+            (setf (session-state session) :initialized)))
         capabilities)
     (error (failure) (session-close session failure) (error failure))))
 

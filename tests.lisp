@@ -63,6 +63,32 @@
                  setup (namestring (merge-pathnames "daphne.asd" root)))
            options)))
 
+(defun test-close-during-initialize ()
+  "Close after receipt but before the initializing caller observes its response."
+  (dolist (failure (list nil (make-condition 'dap-transport-error :message "EOF")))
+    (multiple-value-bind (session transport) (fixture-session)
+      (let ((first t))
+        (flet ((close-after-response ()
+                 (unless first
+                   (loop repeat 1000
+                         until (bt:with-lock-held ((session-lock session))
+                                 (let ((entry (gethash 1 (session-pending session))))
+                                   (and entry (pending-response entry))))
+                         do (sleep 0.005))
+                   (session-close session failure))
+                 (setf first nil)))
+          (unwind-protect
+               (progn
+                 (check (json-get (session-initialize session :cancel-p #'close-after-response)
+                                  "supportsConfigurationDoneRequest"))
+                 (check (eq (session-state session) (if failure :failed :closed)))
+                 (check-error (if failure 'dap-transport-error 'dap-state-error)
+                              (lambda () (session-request session "echo" (json-object))))
+                 (session-close session)
+                 (check (eq failure (session-failure session)))
+                 (check (not (sb-ext:process-alive-p (adapter-process transport)))))
+            (session-close session)))))))
+
 (defun test-lifecycle ()
   "Exercise launch and attach, configuration ordering and every semantic operation."
   (dolist (mode '(:launch :attach))
@@ -239,6 +265,7 @@
 (defun run-tests ()
   "Run framing and actual adapter-process tests; return assertion count."
   (let ((*test-checks* 0))
+    (test-close-during-initialize)
     (test-framing) (test-lifecycle) (test-correlation) (test-failures) (test-adversarial)
     (format t "~&Daphne: ~D assertions passed.~%" *test-checks*)
     *test-checks*))
