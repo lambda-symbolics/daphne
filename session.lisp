@@ -13,6 +13,10 @@
     :initform      (bt:make-lock "DAP session")
     :reader        session-lock
     :documentation "Guards the state, pending requests, and event queue.")
+   (event-consumer-lock
+    :initform      (bt:make-lock "DAP event consumer")
+    :reader        session-event-consumer-lock
+    :documentation "Serializes event selection and acceptance without blocking the reader.")
    (write-lock
     :initform      (bt:make-lock "DAP writer")
     :reader        session-write-lock
@@ -175,30 +179,55 @@ Adapter termination events set :TERMINATED but permit disconnect/cleanup."
            :name "DAP reader"))
     session))
 
-(defun session--take-events (session name &key first-only)
+(defun session--unlink-event (session cell previous)
+  "Remove CELL under the session lock, accounting for arrivals after selection."
+  (if previous
+      (setf (rest previous) (rest cell))
+      (setf (session-event-queue session) (rest cell)))
+  (unless (rest cell) (setf (session-event-tail session) previous))
+  (decf (session-event-count session)))
+
+(defun session--take-events (session name)
   "Unlink matching events in order while holding the session lock."
   (loop with previous = nil
         for cell on (session-event-queue session)
         for event = (first cell)
         if (equal name (json-get event "event"))
-          do (if previous
-                 (setf (rest previous) (rest cell))
-                 (setf (session-event-queue session) (rest cell)))
-             (unless (rest cell) (setf (session-event-tail session) previous))
-             (decf (session-event-count session))
-             (when first-only (return (list event)))
+          do (session--unlink-event session cell previous)
           and collect event
         else do (setf previous cell)))
 
 (defun session-events (session &key name)
   "Atomically drain queued events in arrival order, optionally only those named NAME."
-  (bt:with-lock-held ((session-lock session))
-    (if name
-        (session--take-events session name)
-        (prog1 (session-event-queue session)
-          (setf (session-event-queue session) nil
-                (session-event-tail session)  nil
-                (session-event-count session) 0)))))
+  (bt:with-lock-held ((session-event-consumer-lock session))
+    (bt:with-lock-held ((session-lock session))
+      (if name
+          (session--take-events session name)
+          (prog1 (session-event-queue session)
+            (setf (session-event-queue session) nil
+                  (session-event-tail session)  nil
+                  (session-event-count session) 0))))))
+
+(defun session-events-page (session count &key accept)
+  "Select up to COUNT events and return them and the remaining snapshot count.
+ACCEPT, when supplied, receives the selected list and remaining count before
+consumption. Treat its event list and payloads as read-only. A nonlocal exit
+leaves the queue unchanged. New arrivals stay queued and count toward the bound.
+ACCEPT must not consume events recursively."
+  (unless (typep count '(integer 1))
+    (error 'dap-limit-error :message "Event page size must be positive."))
+  (bt:with-lock-held ((session-event-consumer-lock session))
+    (multiple-value-bind (events remaining selected-count)
+        (bt:with-lock-held ((session-lock session))
+          (let* ((queue  (session-event-queue session))
+                 (length (min count (session-event-count session))))
+            (values (subseq queue 0 length) (- (session-event-count session) length) length)))
+      (when accept (funcall accept events remaining))
+      (bt:with-lock-held ((session-lock session))
+        (setf (session-event-queue session) (nthcdr selected-count (session-event-queue session)))
+        (unless (session-event-queue session) (setf (session-event-tail session) nil))
+        (decf (session-event-count session) selected-count))
+      (values events remaining))))
 
 (defun deadline (timeout)
   "Return a monotonic deadline for a positive finite timeout in seconds."
@@ -276,15 +305,29 @@ immutable after submission."
         (remhash entry (session-pending session))
         (when (pending-id entry) (remhash (pending-id entry) (session-pending session)))))))
 
-(defun session-wait-event (session name &key (timeout 10) cancel-p)
-  "Remove and return the first event named NAME; preserve other queued events."
+(defun session-wait-event (session name &key (timeout 10) cancel-p accept)
+  "Remove and return the first event named NAME; preserve other queued events.
+ACCEPT, when supplied, receives the read-only event before consumption. A
+nonlocal exit leaves it queued. ACCEPT and CANCEL-P must not consume events
+recursively. Cancellation and timeout are checked again after acceptance."
   (let ((end (deadline timeout)))
     (loop
       (session--check session end cancel-p)
-      (let ((event
-              (bt:with-lock-held ((session-lock session))
-                (first (session--take-events session name :first-only t)))))
-        (when event (return event)))
+      (bt:with-lock-held ((session-event-consumer-lock session))
+        (session--check session end cancel-p)
+        (multiple-value-bind (cell previous)
+            (bt:with-lock-held ((session-lock session))
+              (loop with previous = nil
+                    for cell on (session-event-queue session)
+                    when (equal name (json-get (first cell) "event"))
+                      return (values cell previous)
+                    do (setf previous cell)))
+          (when cell
+            (when accept (funcall accept (first cell)))
+            (session--check session end cancel-p)
+            (bt:with-lock-held ((session-lock session))
+              (session--unlink-event session cell previous))
+            (return (first cell)))))
       (sleep 0.005))))
 
 (defun session-initialize (session &key (arguments (json-object "adapterID" "daphne"

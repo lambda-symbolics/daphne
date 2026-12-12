@@ -11,7 +11,7 @@
            #:transport #:transport-read #:transport-write #:transport-close
            #:stream-transport #:make-stream-transport
            #:session #:make-session #:session-state #:session-capabilities
-           #:session-failure #:session-events #:session-close #:session-request
+           #:session-failure #:session-events #:session-events-page #:session-close #:session-request
            #:session-wait-event #:session-initialize #:session-start
            #:session-configuration-done #:session-set-breakpoints
            #:session-continue #:session-pause #:session-step

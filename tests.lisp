@@ -58,10 +58,8 @@
   (let* ((root  (asdf:system-source-directory "daphne"))
          (setup (or (uiop:getenv "DAPHNE_TEST_SETUP")
                     (namestring (merge-pathnames "../../.qlot/setup.lisp" root)))))
-    (apply #'start-adapter (namestring sb-ext:*runtime-pathname*)
-           (list "--noinform" "--script" (namestring (merge-pathnames "fixture.lisp" root))
-                 setup (namestring (merge-pathnames "daphne.asd" root)))
-           options)))
+    (multiple-value-bind (program arguments) (daphne/test-support:fixture-command setup)
+      (apply #'start-adapter program arguments options))))
 
 (defun test-close-during-initialize ()
   "Close after receipt but before the initializing caller observes its response."
@@ -312,7 +310,82 @@
       (enqueue 7 "output")
       (check (equal '(7) (drain "output")))
       (enqueue 8 "output")
-      (check (equal '(8) (drain))))))
+      (check (= 8 (json-get (first (session-events-page session 1)) "seq")))
+      (enqueue 9 "output")
+      (session-events-page session 1 :accept (lambda (events remaining)
+                                               (declare (ignore events remaining))
+                                               (enqueue 10 "custom")))
+      (enqueue 11 "output")
+      (check (equal '(10 11) (drain))))))
+
+(defun test-event-pages ()
+  "Exercise retryable selections, concurrent arrival and selective consumption."
+  (multiple-value-bind (session transport) (fixture-session :max-events 6)
+    (declare (ignore transport))
+    (unwind-protect
+         (progn
+           (session-initialize session)
+           (session-request session "events" (json-object))
+           (check-error 'dap-limit-error
+                        (lambda ()
+                          (session-events-page session 1
+                           :accept (lambda (events remaining)
+                                     (check (= 1 (length events)))
+                                     (check (= 2 remaining))
+                                     (session-request session "events" (json-object))
+                                     (error 'dap-limit-error :message "rejected")))))
+           (multiple-value-bind (events remaining) (session-events-page session 1)
+             (check (= 1 (json-get (json-get (first events) "body") "ordinal")))
+             (check (= 5 remaining)))
+           (check-error 'dap-limit-error
+                        (lambda ()
+                          (session-wait-event session "custom"
+                           :accept (lambda (event)
+                                     (declare (ignore event))
+                                     (error 'dap-limit-error :message "rejected")))))
+           (check (= 2 (json-get (json-get (session-wait-event session "custom") "body") "ordinal")))
+           (check (equal '(3 1 2 3)
+                         (mapcar (lambda (event) (json-get (json-get event "body") "ordinal"))
+                                 (session-events session)))))
+      (session-close session))))
+
+(defun test-event-acceptance ()
+  "Verify selection accounting and cancellation or timeout during acceptance."
+  (multiple-value-bind (session transport) (fixture-session)
+    (declare (ignore transport))
+    (unwind-protect
+         (progn
+           (session-initialize session)
+           (session-request session "events" (json-object))
+           (session-events-page session 2
+                                :accept (lambda (events remaining)
+                                          (declare (ignore remaining))
+                                          (setf (rest events) nil)))
+           (check (= 1 (length (session-events session)))))
+      (session-close session)))
+  (dolist (case '(:cancel :timeout))
+    (multiple-value-bind (session transport) (fixture-session)
+      (declare (ignore transport))
+      (unwind-protect
+           (progn
+             (session-initialize session)
+             (session-request session "events" (json-object))
+             (let ((cancelled nil))
+               (check-error (if (eq case :cancel) 'dap-cancelled 'dap-timeout)
+                            (lambda ()
+                              (session-wait-event
+                               session "custom"
+                               :timeout  0.05
+                               :cancel-p (lambda () cancelled)
+                               :accept   (lambda (event)
+                                           (declare (ignore event))
+                                           (if (eq case :cancel)
+                                               (setf cancelled t)
+                                               (sleep 0.1)))))))
+             (check (equal '(1 2 3)
+                           (mapcar (lambda (event) (json-get (json-get event "body") "ordinal"))
+                                   (session-events session)))))
+        (session-close session)))))
 
 (defun run-tests ()
   "Run framing and actual adapter-process tests; return assertion count."
@@ -320,5 +393,7 @@
     (test-event-queue)
     (test-close-during-initialize)
     (test-framing) (test-lifecycle) (test-correlation) (test-failures) (test-adversarial)
+    (test-event-pages)
+    (test-event-acceptance)
     (format t "~&Daphne: ~D assertions passed.~%" *test-checks*)
     *test-checks*))
