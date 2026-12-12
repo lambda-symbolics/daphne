@@ -317,11 +317,11 @@ MODE is :LAUNCH or :ATTACH. CONFIGURE is called with SESSION in the waiting
 caller thread after initialized, to set breakpoints and other configuration."
   (unless (member mode '(:launch :attach))
     (error 'dap-state-error :message "Start mode must be :launch or :attach."))
-  (bt:with-lock-held ((session-lock session))
-    (unless (eq (session-state session) :initialized)
-      (error 'dap-state-error :message "Start requires initialized session."))
-    (setf (session-state session) :configuring))
   (let ((configured nil) (end (deadline timeout)))
+    (bt:with-lock-held ((session-lock session))
+      (unless (eq (session-state session) :initialized)
+        (error 'dap-state-error :message "Start requires initialized session."))
+      (setf (session-state session) :configuring))
     (labels ((remaining () (max 0.001 (/ (- end (get-internal-real-time)) internal-time-units-per-second)))
 
              (configure-event (event)

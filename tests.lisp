@@ -101,6 +101,8 @@
              (check (json-get (session-initialize session) "supportsConfigurationDoneRequest"))
              (check (eq :initialized (session-state session)))
              (check-error 'dap-state-error (lambda () (session-initialize session)))
+             (check-error 'dap-limit-error (lambda () (session-start session mode (json-object) :timeout 0)))
+             (check (eq :initialized (session-state session)))
              (let ((configured nil))
                (session-start session mode (json-object "program" "fixture")
                               :configure (lambda (value)
