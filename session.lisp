@@ -45,6 +45,10 @@
     :initform      nil
     :accessor      session-event-queue
     :documentation "Queued events in arrival order.")
+   (event-tail
+    :initform      nil
+    :accessor      session-event-tail
+    :documentation "Last queue cell, or NIL when the queue is empty.")
    (event-count
     :initform      0
     :accessor      session-event-count
@@ -124,8 +128,11 @@ Adapter termination events set :TERMINATED but permit disconnect/cleanup."
            (return-from session--receive nil))
          (when (>= (session-event-count session) (session-max-events session))
            (error 'dap-limit-error :message "DAP event queue exceeds its bound."))
-         (setf (session-event-queue session)
-               (nconc (session-event-queue session) (list message)))
+         (let ((cell (list message)) (tail (session-event-tail session)))
+           (if tail
+               (setf (rest tail) cell)
+               (setf (session-event-queue session) cell))
+           (setf (session-event-tail session) cell))
          (incf (session-event-count session))
          (let ((event (json-get message "event")))
            (cond ((string= event "stopped")
@@ -168,19 +175,30 @@ Adapter termination events set :TERMINATED but permit disconnect/cleanup."
            :name "DAP reader"))
     session))
 
+(defun session--take-events (session name &key first-only)
+  "Unlink matching events in order while holding the session lock."
+  (loop with previous = nil
+        for cell on (session-event-queue session)
+        for event = (first cell)
+        if (equal name (json-get event "event"))
+          do (if previous
+                 (setf (rest previous) (rest cell))
+                 (setf (session-event-queue session) (rest cell)))
+             (unless (rest cell) (setf (session-event-tail session) previous))
+             (decf (session-event-count session))
+             (when first-only (return (list event)))
+          and collect event
+        else do (setf previous cell)))
+
 (defun session-events (session &key name)
   "Atomically drain queued events in arrival order, optionally only those named NAME."
   (bt:with-lock-held ((session-lock session))
     (if name
-        (let ((events (remove-if-not (lambda (event) (equal name (json-get event "event")))
-                                     (session-event-queue session))))
-          (setf (session-event-queue session)
-                (remove-if (lambda (event) (equal name (json-get event "event")))
-                           (session-event-queue session)))
-          (decf (session-event-count session) (length events))
-          events)
+        (session--take-events session name)
         (prog1 (session-event-queue session)
-          (setf (session-event-queue session) nil (session-event-count session) 0)))))
+          (setf (session-event-queue session) nil
+                (session-event-tail session)  nil
+                (session-event-count session) 0)))))
 
 (defun deadline (timeout)
   "Return a monotonic deadline for a positive finite timeout in seconds."
@@ -265,12 +283,7 @@ immutable after submission."
       (session--check session end cancel-p)
       (let ((event
               (bt:with-lock-held ((session-lock session))
-                (let ((event (find name (session-event-queue session)
-                                   :key (lambda (value) (json-get value "event")) :test #'equal)))
-                  (when event
-                    (setf (session-event-queue session) (delete event (session-event-queue session) :count 1))
-                    (decf (session-event-count session)))
-                  event))))
+                (first (session--take-events session name :first-only t)))))
         (when event (return event)))
       (sleep 0.005))))
 

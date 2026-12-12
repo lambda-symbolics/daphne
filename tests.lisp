@@ -292,9 +292,30 @@
         (session-close session)
         (when (and thread (bt:thread-alive-p thread)) (bt:join-thread thread))))))
 
+(defun test-event-queue ()
+  "Exercise interleaved arrivals, selective removals and reuse after draining."
+  (let ((session (make-instance 'session :max-events 4)))
+    (flet ((enqueue (seq name)
+             (session--receive session (json-object "type" "event" "seq" seq "event" name)))
+
+           (drain (&optional name)
+             (mapcar (lambda (event) (json-get event "seq")) (session-events session :name name))))
+      (enqueue 1 "custom") (enqueue 2 "output") (enqueue 3 "custom") (enqueue 4 "custom")
+      (check-error 'dap-limit-error (lambda () (enqueue 5 "output")))
+      (check (equal '(1 3 4) (drain "custom")))
+      (enqueue 5 "custom")
+      (check (= 5 (json-get (session-wait-event session "custom") "seq")))
+      (enqueue 6 "output")
+      (check (equal '(2 6) (drain)))
+      (enqueue 7 "output")
+      (check (equal '(7) (drain "output")))
+      (enqueue 8 "output")
+      (check (equal '(8) (drain))))))
+
 (defun run-tests ()
   "Run framing and actual adapter-process tests; return assertion count."
   (let ((*test-checks* 0))
+    (test-event-queue)
     (test-close-during-initialize)
     (test-framing) (test-lifecycle) (test-correlation) (test-failures) (test-adversarial)
     (format t "~&Daphne: ~D assertions passed.~%" *test-checks*)
