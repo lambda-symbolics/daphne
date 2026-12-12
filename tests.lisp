@@ -157,11 +157,41 @@
              (check (= 2 (json-get second "id"))))
            (let ((failure (check-error 'dap-request-error (lambda () (session-request session "reject" (json-object))))))
              (check (equal "reject" (json-get (dap-request-error-response failure) "command"))))
+           ;; Release the launch response only after the callback has unwound.
+           (let ((release-p nil))
+             (flet ((reject (event)
+                      (declare (ignore event))
+                      (unwind-protect (session-request session "reject" (json-object))
+                        (setf release-p t)))
+
+                    (release ()
+                      (when release-p
+                        (setf release-p nil)
+                        (session-request session "configurationDone" (json-object)))
+                      nil))
+               (let ((failure (check-error 'dap-request-error
+                                           (lambda ()
+                                             (session-request session "launch" (json-object)
+                                                              :on-event #'reject :cancel-p #'release)))))
+                 (check (equal "reject" (json-get (dap-request-error-response failure) "command")))
+                 (check (not release-p))
+                 (check (equal "stopped" (json-get (session-wait-event session "stopped") "event"))))))
            (check (= 3 (json-get (session-request session "echo" (json-object "id" 3)) "id"))))
       (session-close session))))
 
 (defun test-failures ()
   "Actual process failures and cancellation close and reap the owned adapter."
+  (multiple-value-bind (session transport) (fixture-session)
+    (declare (ignore transport))
+    (unwind-protect
+         (progn
+           (session-initialize session)
+           (check-error 'dap-request-error
+                        (lambda ()
+                          (session-start session :launch (json-object) :timeout 2
+                                         :configure (lambda (value) (session-request value "reject" (json-object))))))
+           (check (eq :failed (session-state session))))
+      (session-close session)))
   (dolist (case '(("bad-frame" dap-protocol-error) ("wrong-correlation" dap-protocol-error)
                   ("wrong-command" dap-protocol-error) ("eof" dap-transport-error)
                   ("hang" dap-timeout)))

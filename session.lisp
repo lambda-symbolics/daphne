@@ -210,12 +210,15 @@ Adapter termination events set :TERMINATED but permit disconnect/cleanup."
   "Send COMMAND and JSON object ARGUMENTS; return body and full response.
 Concurrent requests correlate by request_seq. ON-EVENT consumes queued events
 in the caller thread and may make nested requests; EVENT-NAME restricts this
-to one event name. Timeout/cancellation closes the connection, including when
+to one event name. A nested rejection stops event delivery and is signaled
+once the outer response arrives. Timeout/cancellation closes the connection, including when
 the adapter stops reading. Caller callbacks must be bounded; keep arguments
 immutable after submission."
   (unless (and (stringp command) (argo:json-object-p arguments))
     (error 'dap-protocol-error :message "Request needs a command string and JSON object arguments."))
-  (let* ((end (deadline timeout)) (entry (make-pending :command command)))
+  (let ((end           (deadline timeout))
+        (entry         (make-pending :command command))
+        (event-failure nil))
     (session--check session end cancel-p)
     (bt:with-lock-held ((session-lock session))
       (when (>= (hash-table-count (session-pending session)) (session-max-pending session))
@@ -233,11 +236,16 @@ immutable after submission."
                 :name "DAP request writer")
                (loop
                  (session--check session end cancel-p :pending entry)
-                 (when on-event
-                   (dolist (event (session-events session :name event-name)) (funcall on-event event)))
+                 (when (and on-event (not event-failure))
+                   (handler-case
+                       (dolist (event (session-events session :name event-name))
+                         (funcall on-event event))
+                     ;; Keep the outer request correlated until its own reply arrives.
+                     (dap-request-error (failure) (setf event-failure failure))))
                  (let ((response (bt:with-lock-held ((session-lock session))
                                    (pending-response entry))))
                    (when response
+                     (when event-failure (error event-failure))
                      (unless (json-true-p (gethash "success" response))
                        (error 'dap-request-error
                               :response response
@@ -305,9 +313,13 @@ caller thread after initialized, to set breakpoints and other configuration."
 
              (configure-event (event)
                (when (and (not configured) (equal (json-get event "event") "initialized"))
-                 (when configure (funcall configure session))
-                 (session-configuration-done session :timeout (remaining) :cancel-p cancel-p)
-                 (setf configured t))))
+                 ;; A failed configuration cannot release a delayed launch response.
+                 (handler-case
+                     (progn
+                       (when configure (funcall configure session))
+                       (session-configuration-done session :timeout (remaining) :cancel-p cancel-p)
+                       (setf configured t))
+                   (dap-request-error (failure) (session-close session failure) (error failure))))))
       (handler-case
           (let ((body (session-request session
                                        (ecase mode
