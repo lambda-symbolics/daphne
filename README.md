@@ -2,7 +2,7 @@
 
 Common Lisp Debug Adapter Protocol sessions: framing, correlation, bounded
 requests and events, semantic operations, and adapter process ownership.
-Dependencies: `argo`, `babel`, `bordeaux-threads`, `uiop`. License: ISC.
+Dependencies: `argo`, `babel`, `bordeaux-threads`, `uiop`. License: COLL-Attribution.
 The provided process backend requires SBCL. Implement the `transport` protocol
 for another process manager, a socket, or an existing connection.
 
