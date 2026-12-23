@@ -9,8 +9,10 @@
   (asdf:load-system "daphne"))
 
 (in-package #:daphne)
-(let ((input  (sb-sys:make-fd-stream 0 :input t :element-type '(unsigned-byte 8) :buffering :none))
-      (output (sb-sys:make-fd-stream 1 :output t :element-type '(unsigned-byte 8) :buffering :none))
+(let ((input  (sb-sys:make-fd-stream (sb-sys:fd-stream-fd sb-sys:*stdin*)
+                                    :input t :element-type '(unsigned-byte 8) :buffering :none))
+      (output (sb-sys:make-fd-stream (sb-sys:fd-stream-fd sb-sys:*stdout*)
+                                    :output t :element-type '(unsigned-byte 8) :buffering :none))
       (seq 0) (launch nil) (held nil))
   (labels ((send (value)
              (setf (gethash "seq" value) (incf seq))
