@@ -1,7 +1,7 @@
 # Daphne
 
 Common Lisp Debug Adapter Protocol sessions: framing, correlation, bounded
-requests and events, semantic operations, and adapter process ownership.
+queues, semantic operations, and adapter process ownership.
 Dependencies: `argo`, `babel`, `bordeaux-threads`, `uiop`. License: COLL-Attribution.
 The provided process backend requires SBCL. Implement the `transport` protocol
 for another process manager, a socket, or an existing connection.
@@ -36,7 +36,7 @@ DAP rather than by killing unrelated processes.
             (daphne:session-set-breakpoints
              session (argo:json-object "path" "/path/to/source")
              (vector (argo:json-object "line" 12)))))
-         (daphne:session-wait-event session "stopped" :timeout 30)
+         (daphne:session-wait-event session "stopped")
          (daphne:session-threads session)
          (daphne:session-stack-trace session 1 :levels 20)
          (daphne:session-scopes session 2)
@@ -53,12 +53,12 @@ can mutate the debuggee.
 
 ## Public API
 
-All synchronous request/event-wait functions accept `:timeout` (seconds, default
-10, positive and at most 86400) and `:cancel-p` (zero-argument predicate).
-Timeout/cancellation closes the connection and fails pending requests, including
-when the adapter stops reading stdin. Adapter rejection signals
-`dap-request-error` but permits subsequent requests. Caller callbacks must be
-bounded. Transport cleanup must also be bounded and interrupt blocked I/O.
+Requests and event waits have no execution deadline. Pass `:cancel-p`, a
+zero-argument predicate, to cancel explicitly. When it returns true, Daphne
+signals `dap-cancelled`, closes the connection and releases pending waiters,
+including when the adapter stops reading stdin. Adapter rejection signals
+`dap-request-error` but permits subsequent requests. Keep caller callbacks
+responsive. Bound transport cleanup and interrupt blocked I/O on close.
 
 - `(start-adapter program arguments &key directory environment max-header
   max-body stderr-limit max-events max-pending)` returns session and
@@ -70,39 +70,39 @@ bounded. Transport cleanup must also be bounded and interrupt blocked I/O.
 - `(make-session transport &key max-events max-pending)` starts its reader.
   Defaults are 1024 events and 64 pending requests. Event overflow fails the
   connection; pending-request admission rejects only the new request.
-- `(session-initialize session &key arguments timeout cancel-p)` initializes
-  once and returns capabilities. Default arguments specify one-based indices
-  and path-style sources. Inspect `session-capabilities` for optional features.
-- `(session-start session mode arguments &key configure timeout cancel-p)`
-  accepts `:launch` or `:attach` after initialization. It waits for `initialized`,
-  calls `configure` with the session in the waiting caller thread, and sends
-  `configurationDone` when supported. Delayed launch/attach responses are
-  handled; unrelated queued events are preserved. Bound the configure callback
-  yourself; nested semantic requests have their own deadlines/cancellation.
-- `(session-configuration-done session &key timeout cancel-p)` sends this request
-  when supported. Normally use `session-start` for configuration sequencing.
-- `(session-set-breakpoints session source breakpoints &key timeout cancel-p)`
-  replaces the source's breakpoint set. Pass a source object and breakpoint
-  vector, including `#()` to clear the set.
-- `(session-continue session thread-id &key timeout cancel-p)` continues a stopped
-  session; `(session-pause session thread-id &key timeout cancel-p)` pauses a
-  running session.
-- `(session-step session thread-id kind &key timeout cancel-p)` accepts `:in`,
-  `:over`, or `:out` in a stopped session.
-- `(session-threads session &key timeout cancel-p)` returns threads in running or
+- `(session-initialize session &key arguments cancel-p)` initializes once and
+  returns capabilities. Default arguments specify one-based indices and
+  path-style sources. Inspect `session-capabilities` for optional features.
+- `(session-start session mode arguments &key configure cancel-p)` accepts
+  `:launch` or `:attach` after initialization. It waits for `initialized`, calls
+  `configure` with the session in the waiting caller thread, and sends
+  `configurationDone` when supported. It handles delayed launch/attach
+  responses and preserves unrelated queued events. Pass `cancel-p` explicitly
+  to any requests you make in the configure callback.
+- `(session-configuration-done session &key cancel-p)` sends this request when
+  supported. Normally use `session-start` for configuration sequencing.
+- `(session-set-breakpoints session source breakpoints &key cancel-p)` replaces
+  the source's breakpoint set. Pass a source object and breakpoint vector,
+  including `#()` to clear the set.
+- `(session-continue session thread-id &key cancel-p)` continues a stopped
+  session. `(session-pause session thread-id &key cancel-p)` pauses a running
+  session.
+- `(session-step session thread-id kind &key cancel-p)` accepts `:in`, `:over`,
+  or `:out` in a stopped session.
+- `(session-threads session &key cancel-p)` returns threads in running or
   stopped sessions.
-- `(session-stack-trace session thread-id &key start-frame levels timeout cancel-p)`
+- `(session-stack-trace session thread-id &key start-frame levels cancel-p)`
   defaults to start 0, levels 100.
-- `(session-scopes session frame-id &key timeout cancel-p)` returns frame scopes.
-- `(session-variables session reference &key start count timeout cancel-p)`
-  defaults to start 0, count 100. Stack/variable counts must be 1..10000.
+- `(session-scopes session frame-id &key cancel-p)` returns frame scopes.
+- `(session-variables session reference &key start count cancel-p)` defaults to
+  start 0, count 100. Stack and variable counts must be 1..10000.
   Stack, scope and variable helpers require a stopped session.
-- `(session-evaluate session expression &key frame-id context timeout cancel-p)`
-  takes string expression/context (`"repl"` by default), in running/stopped state.
-- `(session-terminate session &key disconnect terminate-debuggee timeout cancel-p)`
+- `(session-evaluate session expression &key frame-id context cancel-p)` takes
+  string expression/context (`"repl"` by default), in running/stopped state.
+- `(session-terminate session &key disconnect terminate-debuggee cancel-p)`
   sends `terminate`, or `disconnect` for `:disconnect t`, then always closes.
   `terminate-debuggee` controls the disconnect argument (default t).
-- `(session-request session command arguments &key timeout cancel-p on-event event-name)`
+- `(session-request session command arguments &key cancel-p on-event event-name)`
   is the extension boundary: arbitrary command and JSON object arguments,
   concurrent/out-of-order response correlation, body and complete response.
   `on-event` consumes queued events in the caller thread and may make nested
@@ -111,12 +111,12 @@ bounded. Transport cleanup must also be bounded and interrupt blocked I/O.
 - `(session-events session &key name)` drains events in arrival order, optionally
   only the named kind. `(session-events-page session count &key accept)` selects
   a bounded page and returns the events and remaining snapshot count.
-  `(session-wait-event session name &key timeout cancel-p accept)` selects the
+  `(session-wait-event session name &key cancel-p accept)` selects the
   first matching event and preserves unrelated events. An `accept` callback
   runs before consumption, outside the reader lock; a nonlocal exit retains the
   selection. Treat its event list and payloads as read-only. Callbacks must be
   bounded and must not recursively consume events from the same session.
-  Named waits check cancellation and timeout after acceptance before committing.
+  Named waits check cancellation after acceptance before committing.
   Arrivals during acceptance remain queued and count toward the event limit.
 - `(session-close session &optional failure)` closes and cleans up.
   `session-failure` returns the first connection failure.
@@ -132,9 +132,10 @@ sessions permit explicit disconnect/cleanup. Invalid helper state signals
 Subclass `transport`, implementing `transport-read` (decoded object or NIL at
 EOF), `transport-write` (message object), and `transport-close` (idempotent,
 bounded, unblocking both directions). Writes are serialized. A reader thread
-receives events/responses; request writes run in supervised threads so deadlines
-cover blocked writes. Reverse adapter requests receive correlated unsupported
-responses; initialize advertises no reverse-request capability.
+  receives events and responses. Request writes run in separate threads so the
+  caller can check for cancellation during a blocked write. Reverse adapter
+  requests receive correlated unsupported responses. Initialize advertises no
+  reverse-request capability.
 
 `(make-stream-transport input output &key max-header max-body)` owns binary
 streams. For pipe/socket use, specialize close to interrupt blocked I/O before
@@ -151,7 +152,7 @@ Defaults: 8192 header octets and 16 MiB body. Encoding uses argo JSON limits.
 
 All failures inherit `dap-error`, with `dap-error-message` and optional
 `dap-error-cause`: `dap-protocol-error`, `dap-transport-error`, `dap-state-error`,
-`dap-limit-error`, `dap-timeout`, `dap-cancelled`, and `dap-request-error`.
+`dap-limit-error`, `dap-cancelled`, and `dap-request-error`.
 `dap-request-error-response` returns the rejected response. Protocol/correlation
 failures close the connection.
 

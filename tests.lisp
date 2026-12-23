@@ -99,8 +99,6 @@
              (check (json-get (session-initialize session) "supportsConfigurationDoneRequest"))
              (check (eq :initialized (session-state session)))
              (check-error 'dap-state-error (lambda () (session-initialize session)))
-             (check-error 'dap-limit-error (lambda () (session-start session mode (json-object) :timeout 0)))
-             (check (eq :initialized (session-state session)))
              (let ((configured nil))
                (session-start session mode (json-object "program" "fixture")
                               :configure (lambda (value)
@@ -111,7 +109,7 @@
                                              (check (json-get (aref (json-get body "breakpoints") 0) "verified")))))
                (check configured))
              (check (eq :stopped (session-state session)))
-             (check (equal "stopped" (json-get (session-wait-event session "stopped" :timeout 0.1) "event")))
+             (check (equal "stopped" (json-get (session-wait-event session "stopped") "event")))
              (check-error 'dap-state-error (lambda () (session-pause session 1)))
              (check-error 'dap-limit-error (lambda () (session-stack-trace session 1 :levels 0)))
              (check-error 'dap-limit-error (lambda () (session-variables session 4 :count 10001)))
@@ -188,42 +186,40 @@
            (session-initialize session)
            (check-error 'dap-request-error
                         (lambda ()
-                          (session-start session :launch (json-object) :timeout 2
-                                         :configure (lambda (value) (session-request value "reject" (json-object))))))
+                          (session-start session :launch (json-object)
+                                         :configure      (lambda (value) (session-request value "reject" (json-object))))))
            (check (eq :failed (session-state session))))
       (session-close session)))
   (dolist (case '(("bad-frame" dap-protocol-error) ("wrong-correlation" dap-protocol-error)
-                  ("wrong-command" dap-protocol-error) ("eof" dap-transport-error)
-                  ("hang" dap-timeout)))
+                  ("wrong-command" dap-protocol-error) ("eof" dap-transport-error)))
     (multiple-value-bind (session transport) (fixture-session)
       (unwind-protect
            (progn
              (session-initialize session)
              (check-error (second case)
-                          (lambda () (session-request session (first case) (json-object) :timeout 2)))
+                          (lambda () (session-request session (first case) (json-object))))
              (check (eq :failed (session-state session)))
              (check (not (sb-ext:process-alive-p (adapter-process transport)))))
         (session-close session))))
   (multiple-value-bind (session transport) (fixture-session)
-    (session-initialize session)
-    (let ((calls 0))
-      (check-error 'dap-cancelled
-                   (lambda () (session-request session "hang" (json-object)
-                                               :cancel-p (lambda () (> (incf calls) 20)))))
-      (check (not (sb-ext:process-alive-p (adapter-process transport))))))
+    (unwind-protect
+         (progn
+           (session-initialize session)
+           (check-error 'dap-cancelled
+                        (lambda ()
+                          (session-request session "hang" (json-object)
+                                           :cancel-p (lambda () (session-events session :name "request-pending")))))
+           (check (not (sb-ext:process-alive-p (adapter-process transport)))))
+      (session-close session)))
   (multiple-value-bind (session transport) (fixture-session :max-events 2)
     (session-initialize session)
     (check-error 'dap-limit-error (lambda () (session-request session "flood" (json-object))))
-    (check (not (sb-ext:process-alive-p (adapter-process transport)))))
-  (multiple-value-bind (session transport) (fixture-session)
-    (session-initialize session)
-    (check-error 'dap-timeout (lambda () (session-wait-event session "absent" :timeout 0.1)))
     (check (not (sb-ext:process-alive-p (adapter-process transport)))))
   (check-error 'dap-transport-error (lambda () (start-adapter "/nonexistent/daphne-adapter" nil)))
   (check-error 'dap-limit-error (lambda () (fixture-session :max-pending 0))))
 
 (defun test-adversarial ()
-  "Bound blocked writes, preserve events, reject duplicates and enforce admission."
+  "Cancel a blocked write, preserve events, reject duplicates and enforce admission."
   (multiple-value-bind (session transport) (fixture-session)
     (unwind-protect
          (progn
@@ -235,12 +231,11 @@
                                       (session-events session :name "output"))))
            (check (null (session-events session)))
            (session-request session "stop-reading" (json-object))
-           (let ((start (get-internal-real-time)))
-             (check-error 'dap-timeout
-                          (lambda () (session-request session "echo"
-                                                      (json-object "text" (make-string 262144 :initial-element #\x))
-                                                      :timeout 0.2)))
-             (check (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 2)))
+           (check-error 'dap-cancelled
+                        (lambda ()
+                          (session-request session "echo"
+                                           (json-object "text" (make-string 262144 :initial-element #\x))
+                                           :cancel-p (lambda () (session-events session :name "write-started")))))
            (check (not (sb-ext:process-alive-p (adapter-process transport)))))
       (session-close session)))
   (multiple-value-bind (session transport) (fixture-session)
@@ -269,7 +264,7 @@
            (check (not (sb-ext:process-alive-p (adapter-process transport)))))
       (session-close session)))
   (multiple-value-bind (session transport) (fixture-session :max-pending 1)
-    (let ((ready nil) (failure nil) (calls 0) (thread nil))
+    (let ((failure nil) (thread nil))
       (unwind-protect
            (progn
              (session-initialize session)
@@ -277,17 +272,16 @@
                    (bt:make-thread
                     (lambda ()
                       (handler-case
-                          (session-request session "hang" (json-object)
-                                           :cancel-p (lambda ()
-                                                       (when (> (incf calls) 1) (setf ready t)) nil))
-                        (error (cause) (setf failure cause))))))
-             (loop repeat 200 until ready do (sleep 0.005))
-             (check ready)
+                           (session-request session "hang" (json-object))
+                         (error (cause) (setf failure cause))))))
+             (session-wait-event session "request-pending")
              (check-error 'dap-limit-error (lambda () (session-request session "echo" (json-object))))
              (check (eq :initialized (session-state session)))
-             (session-close session)
-             (bt:join-thread thread)
-             (check (typep failure 'dap-state-error))
+             (let ((cancelled (check-error 'dap-cancelled
+                                           (lambda ()
+                                             (session-wait-event session "absent" :cancel-p (constantly t))))))
+               (bt:join-thread thread)
+               (check (eq cancelled failure)))
              (check (not (sb-ext:process-alive-p (adapter-process transport)))))
         (session-close session)
         (when (and thread (bt:thread-alive-p thread)) (bt:join-thread thread))))))
@@ -350,7 +344,7 @@
       (session-close session))))
 
 (defun test-event-acceptance ()
-  "Verify selection accounting and cancellation or timeout during acceptance."
+  "Verify selection accounting and explicit cancellation during acceptance."
   (multiple-value-bind (session transport) (fixture-session)
     (declare (ignore transport))
     (unwind-protect
@@ -363,29 +357,25 @@
                                           (setf (rest events) nil)))
            (check (= 1 (length (session-events session)))))
       (session-close session)))
-  (dolist (case '(:cancel :timeout))
-    (multiple-value-bind (session transport) (fixture-session)
-      (declare (ignore transport))
-      (unwind-protect
-           (progn
-             (session-initialize session)
-             (session-request session "events" (json-object))
-             (let ((cancelled nil))
-               (check-error (if (eq case :cancel) 'dap-cancelled 'dap-timeout)
-                            (lambda ()
-                              (session-wait-event
-                               session "custom"
-                               :timeout  0.05
-                               :cancel-p (lambda () cancelled)
-                               :accept   (lambda (event)
-                                           (declare (ignore event))
-                                           (if (eq case :cancel)
-                                               (setf cancelled t)
-                                               (sleep 0.1)))))))
-             (check (equal '(1 2 3)
-                           (mapcar (lambda (event) (json-get (json-get event "body") "ordinal"))
-                                   (session-events session)))))
-        (session-close session)))))
+  (multiple-value-bind (session transport) (fixture-session)
+    (unwind-protect
+         (progn
+           (session-initialize session)
+           (session-request session "events" (json-object))
+           (let ((cancelled nil))
+             (check-error 'dap-cancelled
+                          (lambda ()
+                            (session-wait-event
+                             session "custom"
+                             :cancel-p (lambda () cancelled)
+                             :accept   (lambda (event)
+                                         (declare (ignore event))
+                                         (setf cancelled t))))))
+           (check (equal '(1 2 3)
+                         (mapcar (lambda (event) (json-get (json-get event "body") "ordinal"))
+                                 (session-events session))))
+           (check (not (sb-ext:process-alive-p (adapter-process transport)))))
+      (session-close session))))
 
 (defun run-tests ()
   "Run framing and actual adapter-process tests; return assertion count."

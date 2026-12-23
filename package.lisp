@@ -1,12 +1,12 @@
 (defpackage #:daphne
-  (:documentation "Debug Adapter Protocol implementation with bounded requests, events, and adapter processes.")
+  (:documentation "Debug Adapter Protocol sessions with bounded queues and owned adapter processes.")
   (:use #:cl)
   (:import-from #:argo #:json-object #:json-get #:json-encode-utf8
                 #:json-decode #:json-boolean #:json-true-p)
   (:export #:dap-error #:dap-error-message #:dap-error-cause
            #:dap-protocol-error #:dap-transport-error #:dap-state-error
            #:dap-request-error #:dap-request-error-response
-           #:dap-timeout #:dap-cancelled #:dap-limit-error
+           #:dap-cancelled #:dap-limit-error
            #:read-frame #:write-frame
            #:transport #:transport-read #:transport-write #:transport-close
            #:stream-transport #:make-stream-transport

@@ -26,9 +26,6 @@
 (define-condition dap-limit-error (dap-error) ()
   (:documentation "A configured resource bound was exceeded."))
 
-(define-condition dap-timeout (dap-error) ()
-  (:documentation "A bounded operation did not complete before its deadline."))
-
 (define-condition dap-cancelled (dap-error) ()
   (:documentation "The caller cancelled an operation."))
 
